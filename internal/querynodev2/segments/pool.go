@@ -1,0 +1,217 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package segments
+
+/*
+#cgo pkg-config: milvus_core
+
+#include <stdlib.h>
+#include <stdint.h>
+#include "common/init_c.h"
+#include "segcore/segcore_init_c.h"
+*/
+import "C"
+
+import (
+	"context"
+	"runtime"
+	"sync"
+
+	"go.uber.org/atomic"
+
+	"github.com/milvus-io/milvus/pkg/v3/config"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/util/conc"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+)
+
+var (
+	// Use separate pool for search/query
+	// and other operations (insert/delete/statistics/etc.)
+	// since in concurrent situation, there operation may block each other in high payload
+
+	sqp       atomic.Pointer[conc.Pool[any]]
+	sqOnce    sync.Once
+	chainPool atomic.Pointer[conc.Pool[any]]
+	chainOnce sync.Once
+	dp        atomic.Pointer[conc.Pool[any]]
+	dynOnce   sync.Once
+
+	// mutatePool serves the online write CGO path (segment Insert/Delete).
+	// It is isolated from the load/management work on DynamicPool so that a
+	// burst of segment loading (e.g. delta-log replay after compaction) cannot
+	// starve online insert/delete, which would otherwise stall tSafe advancement.
+	mutatePool     atomic.Pointer[conc.Pool[any]]
+	mutatePoolOnce sync.Once
+
+	// intentionally leaked CGO tag names
+	cgoTagSQ      = C.CString("CGO_SQ")
+	cgoTagChain   = C.CString("CGO_CHAIN")
+	cgoTagDynamic = C.CString("CGO_DYN")
+	cgoTagMutate  = C.CString("CGO_MUTATE")
+)
+
+func initSQPool() {
+	sqOnce.Do(func() {
+		pt := paramtable.Get()
+		warmup := func() {
+			runtime.LockOSThread()
+			C.SetThreadName(cgoTagSQ)
+		}
+		var pool *conc.Pool[any]
+		pt.WatchPoolSize(&pt.QueryNodeCfg.SearchPoolSize, "qn.sqpool", func(n int) {
+			if pool == nil {
+				pool = conc.NewPool[any](n, conc.WithPreAlloc(false), conc.WithDisablePurge(true))
+				conc.WarmupPool(pool, warmup)
+				return
+			}
+			previous := pool.Cap()
+			if n != previous {
+				resizePool(pool, n, "SQPool")
+				if pool.Cap() > previous {
+					conc.WarmupPool(pool, warmup)
+				}
+			}
+		})
+		sqp.Store(pool)
+		mlog.Info(context.TODO(), "init SQPool done", mlog.Int("size", pool.Cap()))
+	})
+}
+
+// ChainPool bounds heavy native function-chain execution across requests.
+// Submit only at the native operator boundary, never both around a chain and
+// inside its operators: nested submissions to the same pool can deadlock.
+func initChainPool() {
+	chainOnce.Do(func() {
+		pt := paramtable.Get()
+		size := pt.QueryNodeCfg.ChainPoolWorkers()
+		pool := conc.NewPool[any](size,
+			conc.WithPreAlloc(false),
+			conc.WithDisablePurge(false),
+			conc.WithPreHandler(func() {
+				runtime.LockOSThread()
+				C.SetThreadName(cgoTagChain)
+			}),
+		)
+		chainPool.Store(pool)
+		pt.Watch(pt.QueryNodeCfg.ChainPoolSizeFactor.Key, config.NewHandler("qn.chainpool.sizefactor", ResizeChainPool))
+		mlog.Info(context.TODO(), "init ChainPool done", mlog.Int("size", size))
+	})
+}
+
+// GetChainPool returns the node-wide pool for heavy native chain operators.
+// It is separate from SQPool so scans cannot occupy ordinary query fetch workers.
+func GetChainPool() *conc.Pool[any] {
+	initChainPool()
+	return chainPool.Load()
+}
+
+func ResizeChainPool(evt *config.Event) {
+	if evt.HasUpdated {
+		resizePool(GetChainPool(), paramtable.Get().QueryNodeCfg.ChainPoolWorkers(), "ChainPool")
+	}
+}
+
+func initDynamicPool() {
+	dynOnce.Do(func() {
+		pt := paramtable.Get()
+		size := pt.QueryNodeCfg.DynamicPoolWorkers()
+		pool := conc.NewPool[any](
+			size,
+			conc.WithPreAlloc(false),
+			conc.WithDisablePurge(false),
+			conc.WithPreHandler(func() {
+				runtime.LockOSThread()
+				C.SetThreadName(cgoTagDynamic)
+			}), // lock os thread for cgo thread disposal
+		)
+
+		dp.Store(pool)
+		pt.Watch(pt.QueryNodeCfg.DynamicPoolSizeFactor.Key, config.NewHandler("qn.dynamicpool.sizefactor", ResizeDynamicPool))
+		mlog.Info(context.TODO(), "init dynamicPool done", mlog.Int("size", size))
+	})
+}
+
+func initMutatePool() {
+	mutatePoolOnce.Do(func() {
+		pt := paramtable.Get()
+		size := pt.QueryNodeCfg.MutatePoolWorkers()
+		pool := conc.NewPool[any](
+			size,
+			conc.WithPreAlloc(false),
+			conc.WithDisablePurge(false),
+			conc.WithPreHandler(func() {
+				runtime.LockOSThread()
+				C.SetThreadName(cgoTagMutate)
+			}), // lock os thread for cgo thread disposal
+		)
+
+		mutatePool.Store(pool)
+		pt.Watch(pt.QueryNodeCfg.MutatePoolSizeFactor.Key, config.NewHandler("qn.mutatepool.sizefactor", ResizeMutatePool))
+		mlog.Info(context.TODO(), "init mutatePool done", mlog.Int("size", size))
+	})
+}
+
+// GetSQPool returns the singleton pool instance for search/query operations.
+func GetSQPool() *conc.Pool[any] {
+	initSQPool()
+	return sqp.Load()
+}
+
+// GetDynamicPool returns the singleton pool for dynamic cgo operations.
+func GetDynamicPool() *conc.Pool[any] {
+	initDynamicPool()
+	return dp.Load()
+}
+
+// GetMutatePool returns the singleton pool for online write cgo operations
+// (segment Insert/Delete).
+func GetMutatePool() *conc.Pool[any] {
+	initMutatePool()
+	return mutatePool.Load()
+}
+
+func ResizeMutatePool(evt *config.Event) {
+	if evt.HasUpdated {
+		resizePool(GetMutatePool(), paramtable.Get().QueryNodeCfg.MutatePoolWorkers(), "MutatePool")
+	}
+}
+
+func ResizeDynamicPool(evt *config.Event) {
+	if evt.HasUpdated {
+		resizePool(GetDynamicPool(), paramtable.Get().QueryNodeCfg.DynamicPoolWorkers(), "DynamicPool")
+	}
+}
+
+func resizePool(pool interface{ Resize(int) error }, newSize int, tag string) {
+	log := mlog.With(
+		mlog.String("poolTag", tag),
+		mlog.Int("newSize", newSize),
+	)
+
+	if newSize <= 0 {
+		log.Warn(context.TODO(), "cannot set pool size to non-positive value")
+		return
+	}
+
+	err := pool.Resize(newSize)
+	if err != nil {
+		log.Warn(context.TODO(), "failed to resize pool", mlog.Err(err))
+		return
+	}
+	log.Info(context.TODO(), "pool resize successfully")
+}

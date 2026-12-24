@@ -1,0 +1,661 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package querynodev2
+
+/*
+#cgo pkg-config: milvus_core
+
+#include "common/type_c.h"
+#include "segcore/collection_c.h"
+#include "segcore/segment_c.h"
+#include "segcore/segcore_init_c.h"
+#include "common/init_c.h"
+#include "exec/expression/function/init_c.h"
+#include "storage/storage_c.h"
+*/
+import "C"
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/tidwall/gjson"
+	clientv3 "go.etcd.io/etcd/client/v3"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus/internal/distributed/streaming"
+	"github.com/milvus-io/milvus/internal/featureusage"
+	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
+	"github.com/milvus-io/milvus/internal/querynodev2/qvresource"
+	"github.com/milvus-io/milvus/internal/querynodev2/segmentload"
+	"github.com/milvus-io/milvus/internal/querynodev2/segmentload/scheduler"
+	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/querynodev2/transformlogbuffer"
+	"github.com/milvus-io/milvus/internal/registry"
+	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
+	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/internal/util/analyzer"
+	_ "github.com/milvus-io/milvus/internal/util/cgo"
+	"github.com/milvus-io/milvus/internal/util/dependency"
+	"github.com/milvus-io/milvus/internal/util/fileresource"
+	"github.com/milvus-io/milvus/internal/util/initcore"
+	"github.com/milvus-io/milvus/internal/util/pathutil"
+	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
+	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/util"
+	"github.com/milvus-io/milvus/internal/views/sqscheduler"
+	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/config"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
+	"github.com/milvus-io/milvus/pkg/v3/util/lifetime"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
+	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
+)
+
+// make sure QueryNode implements types.QueryNode
+var _ types.QueryNode = (*QueryNode)(nil)
+
+// make sure QueryNode implements types.QueryNodeComponent
+var _ types.QueryNodeComponent = (*QueryNode)(nil)
+
+// QueryNode communicates with outside services and union all
+// services in querynode package.
+//
+// QueryNode implements `types.Component`, `types.QueryNode` interfaces.
+//
+//	`rootCoord` is a grpc client of root coordinator.
+//	`indexCoord` is a grpc client of index coordinator.
+//	`stateCode` is current statement of this query node, indicating whether it's healthy.
+type QueryNode struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	lifetime lifetime.Lifetime[commonpb.StateCode]
+
+	// call once
+	initOnce  sync.Once
+	startOnce sync.Once
+	stopOnce  sync.Once
+
+	// internal components
+	queryViewSegments   atomic.Pointer[qnview.SegmentResourceManager]
+	queryViewServices   atomic.Pointer[queryViewServices]
+	manager             *segments.Manager
+	collectionMetricsMu sync.Mutex // serializes aggregate-mode entity gauge publications
+	serverID            int64
+
+	// segment loader
+	loader *segmentload.Loader
+
+	// etcd client
+	etcdCli *clientv3.Client
+	address string
+
+	factory dependency.Factory
+
+	session *sessionutil.Session
+
+	chunkManager storage.ChunkManager
+
+	// parameter turning hook
+	queryHook optimizers.QueryHook
+
+	metricsRequest *metricsinfo.MetricsRequest
+}
+
+type queryViewServices struct {
+	handler   *qnview.QNQueryViewHandler
+	scheduler *sqscheduler.SQScheduler
+}
+
+// NewQueryNode will return a QueryNode with abnormal state.
+func NewQueryNode(ctx context.Context, factory dependency.Factory) *QueryNode {
+	ctx, cancel := context.WithCancel(ctx)
+	node := &QueryNode{
+		ctx:            ctx,
+		cancel:         cancel,
+		factory:        factory,
+		lifetime:       lifetime.NewLifetime(commonpb.StateCode_Abnormal),
+		metricsRequest: metricsinfo.NewMetricsRequest(),
+	}
+
+	return node
+}
+
+// NewQueryViewSegmentManager builds the manager for the node's lazy QueryView handler.
+// The manager owns the load scheduler and transform buffer. The node scheduler and load pool are shared.
+func (node *QueryNode) NewQueryViewSegmentManager(ctx context.Context, meta qnview.QueryViewLoadMetadataProvider, streams wal.TransformLogStreamManager, metadata qnview.SegmentLoadInfoProvider) qnview.SegmentManager {
+	if node == nil && node.manager == nil || node.loader == nil || meta == nil || streams == nil || metadata == nil {
+		return nil
+	}
+
+	loader := qvresource.NewPhysicalSegmentLoader(node.manager.Segment, node.loader)
+	nodeScheduler := nodescheduler.Get()
+	collections := qvresource.NewCollectionRuntimeManager(meta, streaming.WAL().SchemaClient())
+	pool := segmentload.GetLoadPool()
+	buffer := transformlogbuffer.NewConfigured(ctx, streams)
+	loadScheduler := scheduler.New(pool, paramtable.Get().QueryNodeCfg.LoadMaxPendingPlans.GetAsInt)
+	manager := qnview.NewSegmentResourceManager(ctx, nodeScheduler, loadScheduler, loader,
+		metadata, buffer, collections, packed.OpenLoadManifest)
+	node.queryViewSegments.Store(manager)
+	return manager
+}
+
+// SetQueryViewServices binds the RPC handler and its scheduler to the same shutdown lifecycle.
+func (node *QueryNode) SetQueryViewServices(handler *qnview.QNQueryViewHandler, scheduler *sqscheduler.SQScheduler) {
+	node.queryViewServices.Store(&queryViewServices{handler: handler, scheduler: scheduler})
+}
+
+func (node *QueryNode) initSession() error {
+	minimalIndexVersion, currentIndexVersion, maximumIndexVersion := getIndexEngineVersion()
+	node.session = sessionutil.NewSession(node.ctx,
+		sessionutil.WithIndexEngineVersion(minimalIndexVersion, currentIndexVersion, maximumIndexVersion),
+		sessionutil.WithScalarIndexEngineVersion(
+			common.MinimalScalarIndexEngineVersion,
+			common.CurrentScalarIndexEngineVersion,
+			common.MaximumScalarIndexEngineVersion),
+		sessionutil.WithIndexNonEncoding())
+	if node.session == nil {
+		return merr.WrapErrServiceNotReadyMsg("session is nil, the etcd client connection may have failed")
+	}
+	if err := node.session.Init(typeutil.QueryNodeRole, node.address, false); err != nil {
+		return err
+	}
+	sessionutil.SaveServerInfo(typeutil.QueryNodeRole, node.session.ServerID)
+	paramtable.SetNodeID(node.session.ServerID)
+	node.serverID = node.session.ServerID
+	mlog.Info(node.ctx, "QueryNode init session", mlog.FieldNodeID(node.GetNodeID()), mlog.String("node address", node.session.Address))
+	return nil
+}
+
+// Register register query node at etcd
+func (node *QueryNode) Register() error {
+	if err := node.session.Register(); err != nil {
+		return err
+	}
+	// start liveness check
+	metrics.NumNodes.WithLabelValues(fmt.Sprint(node.GetNodeID()), typeutil.QueryNodeRole).Inc()
+	return nil
+}
+
+func ResizeHighPriorityPool(evt *config.Event) {
+	if evt.HasUpdated {
+		pt := paramtable.Get()
+		newRatio := pt.CommonCfg.HighPriorityThreadCoreCoefficient.GetAsFloat()
+		C.ResizeTheadPool(C.int64_t(0), C.float(newRatio))
+	}
+}
+
+func ResizeMiddlePriorityPool(evt *config.Event) {
+	if evt.HasUpdated {
+		pt := paramtable.Get()
+		newRatio := pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.GetAsFloat()
+		C.ResizeTheadPool(C.int64_t(1), C.float(newRatio))
+	}
+}
+
+func ResizeLowPriorityPool(evt *config.Event) {
+	if evt.HasUpdated {
+		pt := paramtable.Get()
+		newRatio := pt.CommonCfg.LowPriorityThreadCoreCoefficient.GetAsFloat()
+		C.ResizeTheadPool(C.int64_t(2), C.float(newRatio))
+	}
+}
+
+func ResizeAllPools(evt *config.Event) {
+	if evt.HasUpdated {
+		pt := paramtable.Get()
+		// Update the max threads size first to ensure the new limit is applied during resize
+		C.SetThreadPoolMaxThreadsSize(C.int(pt.CommonCfg.ThreadPoolMaxThreadsSize.GetAsInt()))
+		ResizeHighPriorityPool(evt)
+		ResizeMiddlePriorityPool(evt)
+		ResizeLowPriorityPool(evt)
+	}
+}
+
+func (node *QueryNode) RegisterSegcoreConfigWatcher() {
+	pt := paramtable.Get()
+	pt.Watch(pt.CommonCfg.HighPriorityThreadCoreCoefficient.Key,
+		config.NewHandler("common.threadCoreCoefficient.highPriority", ResizeHighPriorityPool))
+	pt.Watch(pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.Key,
+		config.NewHandler("common.threadCoreCoefficient.middlePriority", ResizeMiddlePriorityPool))
+	pt.Watch(pt.CommonCfg.LowPriorityThreadCoreCoefficient.Key,
+		config.NewHandler("common.threadCoreCoefficient.lowPriority", ResizeLowPriorityPool))
+	pt.Watch(pt.CommonCfg.ThreadPoolMaxThreadsSize.Key,
+		config.NewHandler("common.threadCoreCoefficient.maxThreadsSize", ResizeAllPools))
+	applyWriter := func() {
+		if err := initcore.InitDiskFileWriterConfig(node.ctx, pt); err != nil {
+			mlog.Warn(node.ctx, "QueryNode failed to reconfigure file writer params", mlog.Err(err))
+		}
+	}
+	writerHandler := config.NewHandler("queryNode.segcore.load.localFileIO", func(evt *config.Event) {
+		if evt.HasUpdated {
+			applyWriter()
+		}
+	})
+	pt.WatchKeyPrefix("queryNode.segcore.load.localFileIO.", writerHandler)
+	pt.Watch("common.diskWriteMode", writerHandler)
+	pt.Watch("common.diskWriteBufferSizeKb", writerHandler)
+	pt.WatchKeyPrefix("common.diskWriteRateLimiter.", writerHandler)
+	// Watch does not replay changes made during storage initialization.
+	applyWriter()
+	pt.Watch(pt.QueryNodeCfg.LoadFieldDataCellTargetSizeBytes.Key,
+		config.NewHandler("queryNode.segcore.load.fieldData.cellTargetSizeBytes", func(evt *config.Event) {
+			if !evt.HasUpdated {
+				return
+			}
+			newBytes := paramtable.Get().QueryNodeCfg.LoadFieldDataCellTargetSizeBytes.GetAsInt64()
+			initcore.UpdateLoadFieldDataCellTargetSizeBytes(newBytes)
+			mlog.Info(node.ctx, "queryNode.segcore.load.fieldData.cellTargetSizeBytes updated",
+				mlog.Int64("bytes", newBytes))
+		}))
+	initcore.RegisterArrowReaderConfigWatchers(pt, "querynode")
+}
+
+func getIndexEngineVersion() (minimal, current, maximum int32) {
+	cMinimal, cCurrent, cMaximum := C.GetMinimalIndexVersion(), C.GetCurrentIndexVersion(), C.GetMaximumIndexVersion()
+	return int32(cMinimal), int32(cCurrent), int32(cMaximum)
+}
+
+func (node *QueryNode) GetNodeID() int64 {
+	return node.serverID
+}
+
+func (node *QueryNode) CloseSegcore() {
+	// safe stop
+	initcore.CleanRemoteChunkManager()
+	initcore.CleanGlogManager()
+}
+
+func (node *QueryNode) registerMetricsRequest() {
+	node.metricsRequest.RegisterMetricsRequest(metricsinfo.SystemInfoMetrics,
+		func(ctx context.Context, req *milvuspb.GetMetricsRequest, jsonReq gjson.Result) (string, error) {
+			return getSystemInfoMetrics(ctx, req, node)
+		})
+
+	node.metricsRequest.RegisterMetricsRequest(metricsinfo.NodeMemoryMetrics,
+		func(context.Context, *milvuspb.GetMetricsRequest, gjson.Result) (string, error) {
+			return metricsinfo.MarshalComponentInfos(metricsinfo.NodeMemory{
+				Memory:      hardware.GetMemoryCount(),
+				MemoryUsage: hardware.GetUsedMemoryCount(),
+			})
+		})
+
+	node.metricsRequest.RegisterMetricsRequest(metricsinfo.SegmentKey,
+		func(ctx context.Context, req *milvuspb.GetMetricsRequest, jsonReq gjson.Result) (string, error) {
+			collectionID := metricsinfo.GetCollectionIDFromRequest(jsonReq)
+			return getSegmentJSON(node, collectionID), nil
+		})
+
+	node.metricsRequest.RegisterMetricsRequest(metricsinfo.ChannelKey,
+		func(ctx context.Context, req *milvuspb.GetMetricsRequest, jsonReq gjson.Result) (string, error) {
+			return "[]", nil
+		})
+	mlog.Info(node.ctx, "register metrics actions finished")
+}
+
+// Init function init historical and streaming module to manage segments
+func (node *QueryNode) Init() error {
+	var initError error
+	node.initOnce.Do(func() {
+		captureStartConfig()
+		node.registerMetricsRequest()
+		// ctx := context.Background()
+		mlog.Info(node.ctx, "QueryNode session info", mlog.String("metaPath", paramtable.Get().EtcdCfg.MetaRootPath.GetValue()))
+		err := node.initSession()
+		if err != nil {
+			mlog.Error(node.ctx, "QueryNode init session failed", mlog.Err(err))
+			initError = err
+			return
+		}
+
+		err = node.initHook()
+		if err != nil {
+			// auto index cannot work if hook init failed
+			if paramtable.Get().AutoIndexConfig.Enable.GetAsBool() {
+				mlog.Error(node.ctx, "QueryNode init hook failed", mlog.Err(err))
+				initError = err
+				return
+			}
+		}
+		if paramtable.Get().AutoIndexConfig.AutoFilterStrategyEnable.GetAsBool() || optimizers.ActiveInFilterHook() == nil {
+			if err == nil {
+				err = merr.WrapErrServiceInternalMsg("autoFilterStrategy.enable requires an InFilterQueryHook plugin")
+			}
+			mlog.Error(node.ctx, "QueryNode autoFilterStrategy init failed", mlog.Err(err))
+			initError = err
+			return
+		}
+
+		node.factory.Init(paramtable.Get())
+		// init analyzer options
+		if err := analyzer.InitOptions(); err != nil {
+			mlog.Error(node.ctx, "QueryNode init analyzer options failed", mlog.Err(err))
+			initError = err
+			return
+		}
+
+		localRootPath := paramtable.Get().LocalStorageCfg.Path.GetValue()
+		localUsedSize, err := segcore.GetLocalUsedSize(localRootPath)
+		if err != nil {
+			mlog.Warn(node.ctx, "get local used size failed", mlog.Err(err))
+			initError = err
+			return
+		}
+		metrics.QueryNodeDiskUsedSize.WithLabelValues(fmt.Sprint(node.GetNodeID())).Set(float64(localUsedSize / 1024 / 1024))
+
+		node.chunkManager, err = node.factory.NewPersistentStorageChunkManager(node.ctx)
+		if err != nil {
+			mlog.Error(node.ctx, "QueryNode init vector storage failed", mlog.Err(err))
+			initError = err
+			return
+		}
+
+		node.manager = segments.NewManager()
+		node.loader = segmentload.New(node.ctx, node.chunkManager)
+		fileresource.InitManager(node.chunkManager, fileresource.GetLocalMode())
+
+		err = initcore.InitQueryNode(node.ctx)
+		if err != nil {
+			mlog.Error(node.ctx, "QueryNode init segcore failed", mlog.Err(err))
+			initError = err
+			return
+		}
+		node.RegisterSegcoreConfigWatcher()
+
+		cleanupOrphanedSpilloverFiles(node.GetNodeID())
+
+		mlog.Info(node.ctx, "query node init successfully",
+			mlog.Int64("queryNodeID", node.GetNodeID()),
+			mlog.String("Address", node.address),
+		)
+	})
+
+	return initError
+}
+
+// Start mainly start QueryNode's query service.
+func (node *QueryNode) Start() error {
+	node.startOnce.Do(func() {
+		paramtable.SetCreateTime(time.Now())
+		paramtable.SetUpdateTime(time.Now())
+
+		// execution-path feature counters (see internal/featureusage)
+		featureusage.SetEnabled(paramtable.Get().CommonCfg.FeatureUsageCountersEnabled.GetAsBool())
+		mmapEnabled := paramtable.Get().QueryNodeCfg.MmapEnabled.GetAsBool()
+		growingmmapEnable := paramtable.Get().QueryNodeCfg.GrowingMmapEnabled.GetAsBool()
+		mmapVectorIndex := paramtable.Get().QueryNodeCfg.MmapVectorIndex.GetAsBool()
+		mmapVectorField := paramtable.Get().QueryNodeCfg.MmapVectorField.GetAsBool()
+		mmapScalarIndex := paramtable.Get().QueryNodeCfg.MmapScalarIndex.GetAsBool()
+		mmapScalarField := paramtable.Get().QueryNodeCfg.MmapScalarField.GetAsBool()
+
+		node.UpdateStateCode(commonpb.StateCode_Healthy)
+
+		metrics.SetPoolCollectFn(
+			fmt.Sprint(node.GetNodeID()),
+			collectPoolStats,
+		)
+
+		registry.GetInMemoryResolver().RegisterQueryNode(node.GetNodeID(), node)
+		mlog.Info(node.ctx, "query node start successfully",
+			mlog.Int64("queryNodeID", node.GetNodeID()),
+			mlog.String("Address", node.address),
+			mlog.Bool("mmapEnabled", mmapEnabled),
+			mlog.Bool("growingmmapEnable", growingmmapEnable),
+			mlog.Bool("mmapVectorIndex", mmapVectorIndex),
+			mlog.Bool("mmapVectorField", mmapVectorField),
+			mlog.Bool("mmapScalarIndex", mmapScalarIndex),
+			mlog.Bool("mmapScalarField", mmapScalarField),
+		)
+	})
+
+	return nil
+}
+
+// hasOtherActiveQueryNode checks via session whether there is any other
+// non-stopping query node, including one embedded in a streaming node. While one
+// exists the cluster is still serving, and the data can be migrated to it or to
+// a replacement node. An error means the answer is unknown.
+func (node *QueryNode) hasOtherActiveQueryNode(ctx context.Context) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, paramtable.Get().EtcdCfg.RequestTimeout.GetAsDuration(time.Millisecond))
+	defer cancel()
+	sessions, _, err := node.session.GetSessions(ctx, typeutil.QueryNodeRole)
+	if err != nil {
+		return false, err
+	}
+
+	for _, sess := range sessions {
+		if sess.ServerID != node.GetNodeID() && !sess.Stopping {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// waitForNoActiveQueryNode returns when a successful lookup finds no peer or
+// when local migration no longer needs the result.
+func (node *QueryNode) waitForNoActiveQueryNode(ctx context.Context) {
+	for {
+		hasOther, err := node.hasOtherActiveQueryNode(ctx)
+		if ctx.Err() != nil || (err == nil && !hasOther) {
+			return
+		}
+		if err != nil {
+			mlog.Warn(ctx, "failed to check other active query node, keep migrating data", mlog.Err(err))
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+// Stop mainly stop QueryNode's query service, historical loop and streaming loop.
+func (node *QueryNode) Stop() error {
+	node.stopOnce.Do(func() {
+		mlog.Info(node.ctx, "Query node stop...")
+		migrationCtx, cancelMigration := context.WithTimeout(context.WithoutCancel(node.ctx),
+			paramtable.Get().QueryNodeCfg.GracefulStopTimeout.GetAsDuration(time.Second))
+		defer cancelMigration()
+		err := node.session.GoingStop()
+		canMigrate := err == nil && util.MustSelectWALName() != message.WALNameRocksmq
+		if !canMigrate {
+			cancelMigration()
+		}
+		views := node.queryViewServices.Load()
+		viewMigrationCtx, finishViews := context.WithCancel(migrationCtx)
+		var queryViews sync.WaitGroup
+		if views == nil {
+			finishViews()
+		} else {
+			// The handler rejects new preparations and drains physical resources after migration.
+			queryViews.Go(func() {
+				defer finishViews()
+				err := views.handler.Close(migrationCtx)
+				// Keep Ready views serviceable throughout migration. Once it ends,
+				// cancel queued work before waiting for its pinned reads to drain.
+				views.scheduler.Close()
+				if err != nil {
+					mlog.Info(node.ctx, "query view graceful close interrupted, waiting for local cleanup", mlog.Err(err))
+					// Cancellation ends migration, not native ownership. Join the
+					// same cleanup before allowing segcore to be destroyed.
+					_ = views.handler.Close(context.WithoutCancel(node.ctx))
+				}
+			})
+		}
+		if err != nil {
+			mlog.Warn(node.ctx, "session fail to go stopping state", mlog.Err(err))
+		} else if canMigrate { // rocksmq cannot migrate because it uses local storage.
+			metrics.StoppingBalanceNodeNum.WithLabelValues().Set(1)
+			// TODO: Redundant timeout control, graceful stop timeout is controlled by outside by `component`.
+			// Integration test is still using it, Remove it in future.
+			migrateTimeout := paramtable.Get().QueryNodeCfg.MigrateDataTimeout.GetAsDurationByParse()
+			migrateDeadline := time.Now().Add(migrateTimeout)
+			var peerCheckDone chan struct{}
+
+		outer:
+			for {
+				if viewMigrationCtx.Err() != nil {
+					break outer
+				}
+
+				// Keep observing local migration even if the session read stalls.
+				if peerCheckDone == nil || time.Now().After(migrateDeadline) {
+					peerCheckDone = make(chan struct{})
+					go func() {
+						defer close(peerCheckDone)
+						node.waitForNoActiveQueryNode(migrationCtx)
+					}()
+				}
+
+				select {
+				case <-peerCheckDone:
+					if migrationCtx.Err() == nil {
+						mlog.Warn(node.ctx, "migrate data stopped due to no active query node available to accept data",
+							mlog.FieldNodeID(node.GetNodeID()),
+							mlog.Duration("migrateTimeout", migrateTimeout),
+						)
+					}
+					break outer
+				case <-viewMigrationCtx.Done():
+					if migrationCtx.Err() == nil {
+						break outer
+					}
+					mlog.Warn(node.ctx, "migrate data timed out", mlog.Int64("ServerID", node.GetNodeID()))
+					break outer
+				case <-time.After(time.Second):
+					mlog.Info(node.ctx, "migrate data...", mlog.Int64("ServerID", node.GetNodeID()))
+				}
+			}
+
+			cancelMigration()
+			if peerCheckDone != nil {
+				<-peerCheckDone
+			}
+
+			metrics.StoppingBalanceNodeNum.WithLabelValues().Set(0)
+		}
+
+		// Local drain can outlive migration while queries still hold resources.
+		queryViews.Wait()
+		node.UpdateStateCode(commonpb.StateCode_Abnormal)
+		node.lifetime.Wait()
+		if node.session != nil {
+			node.session.Stop()
+		}
+
+		node.CloseSegcore()
+
+		// Cancel the node context after local resources have drained.
+		node.cancel()
+	})
+	return nil
+}
+
+// UpdateStateCode updata the state of query node, which can be initializing, healthy, and abnormal
+func (node *QueryNode) UpdateStateCode(code commonpb.StateCode) {
+	node.lifetime.SetState(code)
+}
+
+// SetEtcdClient assigns parameter client to its member etcdCli
+func (node *QueryNode) SetEtcdClient(client *clientv3.Client) {
+	node.etcdCli = client
+}
+
+func (node *QueryNode) GetAddress() string {
+	return node.address
+}
+
+func (node *QueryNode) SetAddress(address string) {
+	node.address = address
+}
+
+// initHook installs the parameter tuning hook: the one compiled into this
+// binary if a distribution installed one, otherwise the plug-in at
+// queryNode.soPath.
+//
+// A compiled-in hook is used and queryNode.soPath is ignored. The compiled-in
+// hook is otherwise treated exactly as the plug-in is: the same two Init calls
+// with the autoIndex configuration, the same watchers.
+func (node *QueryNode) initHook() error {
+	hoo, err := optimizers.LoadQueryHook()
+	if err != nil {
+		return err
+	}
+	return node.useQueryHook(hoo)
+}
+
+// useQueryHook initializes a query hook with the autoIndex configuration,
+// installs it and watches that configuration on its behalf. It is the same
+// for a plug-in and a compiled-in hook, which is the point: a hook a
+// distribution compiled in must not be a second-class one.
+func (node *QueryNode) useQueryHook(hoo optimizers.QueryHook) error {
+	if err := optimizers.InitQueryHook(hoo); err != nil {
+		if !paramtable.Get().AutoIndexConfig.Enable.GetAsBool() && optimizers.ActiveInFilterHook() != nil {
+			optimizers.WatchQueryHook(node.ctx, hoo, "queryHook")
+		}
+		return err
+	}
+
+	node.queryHook = hoo
+	node.handleQueryHookEvent()
+	return nil
+}
+
+func (node *QueryNode) handleQueryHookEvent() {
+	optimizers.WatchQueryHook(node.ctx, node.queryHook, "queryHook")
+}
+
+// cleanupOrphanedSpilloverFiles removes leftover TEXT LOB spillover files
+// from previous QueryNode runs
+func cleanupOrphanedSpilloverFiles(nodeID int64) {
+	mmapDir := pathutil.GetPath(pathutil.GrowingMMapPath, nodeID)
+	spilloverDir := filepath.Join(mmapDir, "growing_lob")
+
+	if _, err := os.Stat(spilloverDir); os.IsNotExist(err) {
+		return
+	}
+
+	mlog.Info(context.TODO(), "cleaning up orphaned TEXT LOB spillover files",
+		mlog.String("path", spilloverDir))
+
+	if err := os.RemoveAll(spilloverDir); err != nil {
+		mlog.Warn(context.TODO(), "failed to clean up orphaned TEXT LOB spillover files",
+			mlog.String("path", spilloverDir),
+			mlog.Err(err))
+		return
+	}
+
+	mlog.Info(context.TODO(), "orphaned TEXT LOB spillover files cleaned up",
+		mlog.String("path", spilloverDir))
+}

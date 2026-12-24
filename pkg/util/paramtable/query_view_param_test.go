@@ -1,0 +1,134 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package paramtable
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestQueryViewConfiguration(t *testing.T) {
+	bt := NewBaseTable(SkipRemote(true), SkipEnv(true), Files([]string{}))
+	t.Cleanup(bt.mgr.Close)
+	params := &ComponentParam{}
+	params.Init(bt)
+	p := &params.QueryViewCfg
+	require.Equal(t, HandoffPolicyLinear, p.GetHandoffPolicy())
+	require.Equal(t, 30*time.Second, p.LinearHandoffDuration.GetAsDurationByParse())
+	require.Equal(t, .1, p.LinearHandoffInitialRatio.GetAsFloat())
+	require.Equal(t, 30*time.Second, p.MirroringLinearMirrorDuration.GetAsDurationByParse())
+	require.Equal(t, 30*time.Second, p.MirroringLinearLinearDuration.GetAsDurationByParse())
+	require.Equal(t, .1, p.MirroringLinearLinearInitialRatio.GetAsFloat())
+	require.Equal(t, 5*time.Second, p.MirroringLinearTimeout.GetAsDurationByParse())
+	initial, mirror, valid := p.GetHandoffRatios(HandoffPolicyMirroringLinear)
+	require.True(t, valid)
+	require.Equal(t, .1, initial)
+	require.Equal(t, .01, mirror)
+	require.Equal(t, time.Minute, p.BalancerReconcileInterval.GetAsDurationByParse())
+	require.Equal(t, "queryView.logicalSize.segmentBaseCost", p.LogicalSizeSegmentBaseCost.Key)
+	require.Equal(t, "queryView.balancer.scoring.targetLogicalSizePerNode", p.BalancerTargetLogicalSizePerNode.Key)
+	require.Equal(t, int64(16), p.LogicalSizeSegmentBaseCost.GetAsInt64())
+	require.Equal(t, "rowCount", p.LogicalSizeSource.GetValue())
+	require.Equal(t, int64(64*1024), p.LogicalSizeBytesPerUnit.GetAsSize())
+	require.Equal(t, int64(100000), p.BalancerTargetLogicalSizePerNode.GetAsInt64())
+	defaults := map[string]string{
+		"handoffPolicy.mirroringLinear.mirrorDuration":     "30s",
+		"handoffPolicy.mirroringLinear.mirrorRatio":        "0.01",
+		"handoffPolicy.mirroringLinear.linearDuration":     "30s",
+		"handoffPolicy.mirroringLinear.linearInitialRatio": "0.1",
+		"handoffPolicy.mirroringLinear.timeout":            "5s",
+		"handoffPolicy.type":                               "linear",
+		"handoffPolicy.linear.duration":                    "30s",
+		"handoffPolicy.linear.initialRatio":                "0.1",
+		"logicalSize.source":                               "rowCount",
+		"logicalSize.bytesPerUnit":                         "64KB",
+		"logicalSize.segmentBaseCost":                      "16",
+		"balancer.shardBatchSize":                          "100",
+		"balancer.reconcileInterval":                       "1m",
+		"balancer.optimization.enabled":                    "true",
+		"balancer.optimization.minScoreGain":               "1",
+		"balancer.scoring.targetLogicalSizePerNode":        "100000",
+		"balancer.scoring.resourceGroup.weight":            "1",
+		"balancer.scoring.resourceGroup.relativeTolerance": "0.1",
+		"balancer.scoring.resourceGroup.absoluteTolerance": "100000",
+		"balancer.scoring.concentration.shardWeight":       "1",
+		"balancer.scoring.concentration.collectionWeight":  "1",
+		"balancer.scoring.concentration.relativeTolerance": "0.1",
+		"balancer.scoring.fanout.weight":                   "1",
+		"balancer.scoring.fanout.hysteresis":               "0.1",
+		"balancer.scoring.movement.moveCostPerUnit":        "0.02",
+		"balancer.scoring.movement.loadCostPerUnit":        "0.08",
+	}
+	// Projections contain configured source/overlay values, not unset defaults.
+	for key, value := range defaults {
+		require.NoError(t, params.Save("queryView."+key, value))
+	}
+	for _, component := range []string{"querycoord", "querynode", "streamingnode", "proxy"} {
+		projected := params.GetComponentConfigurations(component, "queryview")
+		for key, want := range defaults {
+			require.Equal(t, want, projected[strings.ToLower(strings.ReplaceAll("queryview"+key, ".", ""))], component+": "+key)
+		}
+	}
+	require.Empty(t, params.GetComponentConfigurations("querycoord", "queryCoord.queryView"))
+	require.NoError(t, params.Save(p.BalancerReconcileInterval.Key, "250ms"))
+	require.Equal(t, 250*time.Millisecond, p.BalancerReconcileInterval.GetAsDurationByParse())
+	require.Equal(t, "250ms", params.GetComponentConfigurations("querycoord", "queryviewbalancerreconcileinterval")["queryviewbalancerreconcileinterval"])
+}
+
+func TestQueryViewHandoffPolicy(t *testing.T) {
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files([]string{}))
+	t.Cleanup(base.mgr.Close)
+	params := &ComponentParam{}
+	params.Init(base)
+	cfg := &params.QueryViewCfg
+	for _, tc := range []struct {
+		key    string
+		policy HandoffPolicy
+		other  HandoffPolicy
+	}{
+		{cfg.LinearHandoffInitialRatio.Key, HandoffPolicyLinear, HandoffPolicyMirroringLinear},
+		{cfg.MirroringLinearLinearInitialRatio.Key, HandoffPolicyMirroringLinear, HandoffPolicyLinear},
+		{cfg.MirroringLinearMirrorRatio.Key, HandoffPolicyMirroringLinear, HandoffPolicyLinear},
+	} {
+		for _, bad := range []string{"0.1x", "1e309", "NaN", "-0.1", "1.1"} {
+			require.NoError(t, params.Save(tc.key, bad))
+			_, _, valid := cfg.GetHandoffRatios(tc.policy)
+			require.False(t, valid, "%s=%s", tc.key, bad)
+			_, _, otherValid := cfg.GetHandoffRatios(tc.other)
+			require.True(t, otherValid, "%s=%s must not affect %s", tc.key, bad, tc.other)
+		}
+		require.NoError(t, params.Reset(tc.key))
+	}
+	for _, test := range []struct {
+		value string
+		want  HandoffPolicy
+	}{
+		{string(HandoffPolicyLinear), HandoffPolicyLinear},
+		{string(HandoffPolicyMirroringLinear), HandoffPolicyMirroringLinear},
+		{string(HandoffPolicyImmediate), HandoffPolicyImmediate},
+		{"unknown", HandoffPolicyImmediate},
+		{"", HandoffPolicyImmediate},
+	} {
+		require.NoError(t, params.Save(cfg.HandoffPolicy.Key, test.value))
+		require.Equal(t, test.want, cfg.GetHandoffPolicy())
+	}
+	require.NoError(t, params.Reset(cfg.HandoffPolicy.Key))
+	require.Equal(t, HandoffPolicyLinear, cfg.GetHandoffPolicy())
+}

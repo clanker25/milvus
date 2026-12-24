@@ -1,0 +1,186 @@
+package assignment
+
+import (
+	"context"
+	"io"
+	"sync"
+
+	"google.golang.org/protobuf/encoding/protojson"
+
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
+)
+
+// newAssignmentDiscoverClient creates a new assignment discover client.
+func newAssignmentDiscoverClient(w *watcher, streamClient streamingpb.StreamingCoordAssignmentService_AssignmentDiscoverClient) *assignmentDiscoverClient {
+	c := &assignmentDiscoverClient{
+		lifetime:              typeutil.NewLifetime(),
+		w:                     w,
+		streamClient:          streamClient,
+		logger:                mlog.With(),
+		requestCh:             make(chan *streamingpb.AssignmentDiscoverRequest, 16),
+		exitCh:                make(chan struct{}),
+		wg:                    sync.WaitGroup{},
+		lastErrorReportedTerm: make(map[string]int64),
+		clusterID:             paramtable.Get().CommonCfg.ClusterPrefix.GetValue(),
+	}
+	c.executeBackgroundTask()
+	return c
+}
+
+// assignmentDiscoverClient is the client for assignment discover.
+type assignmentDiscoverClient struct {
+	lifetime              *typeutil.Lifetime
+	w                     *watcher
+	logger                *mlog.Logger
+	requestCh             chan *streamingpb.AssignmentDiscoverRequest
+	exitCh                chan struct{}
+	wg                    sync.WaitGroup
+	streamClient          streamingpb.StreamingCoordAssignmentService_AssignmentDiscoverClient
+	lastErrorReportedTerm map[string]int64
+	clusterID             string
+}
+
+// ReportAssignmentError reports the assignment error to server.
+func (c *assignmentDiscoverClient) ReportAssignmentError(ctx context.Context, pchannel types.PChannelInfo, err error) error {
+	if !c.lifetime.Add(typeutil.LifetimeStateWorking) {
+		return status.NewOnShutdownError("assignment discover client is closing")
+	}
+	defer c.lifetime.Done()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// A closed stream never sends what is queued. With room in the queue the
+	// select below could pick the send and lose the report.
+	if !c.IsAvailable() {
+		return status.NewOnShutdownError("assignment discover client is closing")
+	}
+	statusErr := status.AsStreamingError(err).AsPBError()
+	select {
+	case c.requestCh <- &streamingpb.AssignmentDiscoverRequest{
+		Command: &streamingpb.AssignmentDiscoverRequest_ReportError{
+			ReportError: &streamingpb.ReportAssignmentErrorRequest{
+				Pchannel: types.NewProtoFromPChannelInfo(pchannel),
+				Err:      statusErr,
+			},
+		},
+	}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.exitCh:
+		return status.NewOnShutdownError("assignment discover client is closing")
+	}
+}
+
+func (c *assignmentDiscoverClient) IsAvailable() bool {
+	select {
+	case <-c.Available():
+		return false
+	default:
+		return true
+	}
+}
+
+// Available returns a channel that will be closed when the assignment discover client is available.
+func (c *assignmentDiscoverClient) Available() <-chan struct{} {
+	return c.exitCh
+}
+
+// Close closes the assignment discover client.
+func (c *assignmentDiscoverClient) Close() {
+	c.lifetime.SetState(typeutil.LifetimeStateStopped)
+	c.lifetime.Wait()
+
+	close(c.requestCh)
+	c.wg.Wait()
+}
+
+func (c *assignmentDiscoverClient) executeBackgroundTask() {
+	c.wg.Add(2)
+	go c.recvLoop()
+	go c.sendLoop()
+}
+
+// sendLoop sends the request to server.
+func (c *assignmentDiscoverClient) sendLoop() (err error) {
+	defer c.wg.Done()
+	for {
+		req, ok := <-c.requestCh
+		if !ok {
+			// send close message and close send operation.
+			if err := c.streamClient.Send(&streamingpb.AssignmentDiscoverRequest{
+				Command: &streamingpb.AssignmentDiscoverRequest_Close{},
+			}); err != nil {
+				return err
+			}
+			return c.streamClient.CloseSend()
+		}
+		if c.shouldIgnore(req) {
+			continue
+		}
+		if err := c.streamClient.Send(req); err != nil {
+			return err
+		}
+	}
+}
+
+// shouldIgnore checks if the request should be ignored.
+func (c *assignmentDiscoverClient) shouldIgnore(req *streamingpb.AssignmentDiscoverRequest) bool {
+	switch req := req.Command.(type) {
+	case *streamingpb.AssignmentDiscoverRequest_ReportError:
+		if term, ok := c.lastErrorReportedTerm[req.ReportError.Pchannel.Name]; ok && req.ReportError.Pchannel.Term <= term {
+			// If the error at newer term has been reported, ignore it right now.
+			return true
+		}
+		c.lastErrorReportedTerm[req.ReportError.Pchannel.Name] = req.ReportError.Pchannel.Term
+	}
+	return false
+}
+
+// recvLoop receives the message from server.
+// 1. FullAssignment
+// 2. Close
+func (c *assignmentDiscoverClient) recvLoop() (err error) {
+	defer func() {
+		c.wg.Done()
+		close(c.exitCh)
+	}()
+	for {
+		resp, err := c.streamClient.Recv()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		switch resp := resp.Response.(type) {
+		case *streamingpb.AssignmentDiscoverResponse_FullAssignment:
+			if resp.FullAssignment.VersionByRevision == nil {
+				marshaledFullAssignment, _ := protojson.Marshal(resp.FullAssignment)
+				c.logger.Warn(context.TODO(), "VersionByRevision is nil, from legacy mixcoord server, skipping", mlog.String("assignment", string(marshaledFullAssignment)))
+				continue
+			}
+			newIncomingVersion := typeutil.VersionInt64Pair{
+				// Version field is wrong implementation, so using VersionByRevision instead here.
+				Global: resp.FullAssignment.VersionByRevision.Global,
+				Local:  resp.FullAssignment.VersionByRevision.Local,
+			}
+			c.w.Update(types.VersionedStreamingNodeAssignments{
+				StreamingVersion: resp.FullAssignment.StreamingVersion,
+				Version:          newIncomingVersion,
+				ReplicateConfigHelper: replicateutil.MustNewConfigHelper(
+					c.clusterID,
+					resp.FullAssignment.ReplicateConfiguration),
+			})
+		case *streamingpb.AssignmentDiscoverResponse_Close:
+			// nothing to do now, just wait io.EOF.
+		}
+	}
+}

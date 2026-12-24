@@ -1,0 +1,114 @@
+//go:build test && dynamic
+
+package qvresource
+
+import (
+	"context"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
+	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+)
+
+type fakeQVCollectionManager struct {
+	collection      *segments.Collection
+	getCount        int
+	putCollectionID int64
+	putSchema       *schemapb.CollectionSchema
+	putIndexMeta    *segcorepb.CollectionIndexMeta
+	putLoadMeta     *querypb.LoadMetaInfo
+	putCount        int
+	refCollection   int64
+	refCount        uint32
+	unrefCollection int64
+	unrefCount      uint32
+	err             error
+}
+
+func (m *fakeQVCollectionManager) Get(int64) *segments.Collection {
+	m.getCount++
+	return m.collection
+}
+
+func (m *fakeQVCollectionManager) PutOrRef(collectionID int64, schema *schemapb.CollectionSchema, indexMeta *segcorepb.CollectionIndexMeta, loadMeta *querypb.LoadMetaInfo) error {
+	m.putCollectionID = collectionID
+	m.putSchema = schema
+	m.putIndexMeta = indexMeta
+	m.putLoadMeta = loadMeta
+	m.putCount++
+	return m.err
+}
+
+func (m *fakeQVCollectionManager) Ref(collectionID int64, count uint32) bool {
+	m.refCollection = collectionID
+	m.refCount = count
+	return true
+}
+
+func (m *fakeQVCollectionManager) Unref(collectionID int64, count uint32) bool {
+	m.unrefCollection = collectionID
+	m.unrefCount = count
+	return true
+}
+
+type fakeQVLoadMetadataProvider struct {
+	partitionIDs []int64
+	loadFields   []int64
+	err          error
+}
+
+func (p *fakeQVLoadMetadataProvider) GetQueryViewLoadInfo(_ context.Context, collectionID int64, version qnview.QueryViewLoadInfoVersion) (qnview.QueryViewLoadInfo, error) {
+	fields := make([]*viewpb.LoadFieldConfig, 0, len(p.loadFields))
+	for _, fieldID := range p.loadFields {
+		fields = append(fields, &viewpb.LoadFieldConfig{FieldId: fieldID})
+	}
+	requiredFields := fields
+	if len(requiredFields) == 0 {
+		requiredFields = []*viewpb.LoadFieldConfig{{FieldId: 100}}
+	}
+	return qnview.QueryViewLoadInfo{
+		CollectionID: collectionID, Version: version,
+		PartitionIDs:   append([]int64(nil), p.partitionIDs...),
+		LoadFields:     fields,
+		RequiredFields: requiredFields,
+	}, p.err
+}
+
+type fakeQVCollectionRuntime struct {
+	collection    *segments.Collection
+	collectionID  int64
+	databaseName  string
+	schema        *schemapb.CollectionSchema
+	schemaVersion int64
+}
+
+func (r fakeQVCollectionRuntime) CollectionID() int64 {
+	return r.collectionID
+}
+
+func (r fakeQVCollectionRuntime) DatabaseName() string {
+	return r.databaseName
+}
+
+func (r fakeQVCollectionRuntime) Schema() *schemapb.CollectionSchema {
+	return r.schema
+}
+
+func (r fakeQVCollectionRuntime) SchemaVersion() int64 {
+	return r.schemaVersion
+}
+
+func (r fakeQVCollectionRuntime) CCollection() *segcore.CCollection {
+	return nil
+}
+
+func (r fakeQVCollectionRuntime) Collection() *segments.Collection {
+	return r.collection
+}
+
+func (r fakeQVCollectionRuntime) IndexInfos() []*indexpb.IndexInfo { return nil }

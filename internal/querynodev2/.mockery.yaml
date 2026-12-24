@@ -1,0 +1,13 @@
+quiet: False
+with-expecter: False
+inpackage: True
+filename: "mock_{{.InterfaceNameSnake}}.go"
+mockname: "Mock{{.InterfaceName}}"
+outpkg: "{{.PackageName}}"
+dir: "{{.InterfaceDir}}"
+packages:
+  github.com/milvus-io/milvus/internal/querynodev2/segments:
+    interfaces:
+      SegmentManager:
+      CollectionManager:
+      Segment:
